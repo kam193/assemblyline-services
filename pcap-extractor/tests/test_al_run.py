@@ -52,6 +52,14 @@ def _collect_heuristic_ids(sections) -> set:
     return ids
 
 
+def _all_sections(sections) -> list:
+    flat = []
+    for section in sections:
+        flat.append(section)
+        flat += _all_sections(section.subsections)
+    return flat
+
+
 def _conversation_sections(section) -> list:
     """Flatten to the per-conversation sections (title contains the '->' arrow)."""
     sections = [section] if "->" in section.title_text else []
@@ -554,3 +562,203 @@ class TestAssemblylineServiceSuspiciousTxt:
         request = _run_with_txt(service, monkeypatch, queries, config)
 
         assert 5 not in _collect_heuristic_ids(request.result.sections)
+
+
+class TestAssemblylineServiceWebsocket:
+    @pytest.mark.parametrize(
+        "name, uri",
+        [
+            ("websocket.pcap", "ws://127.0.0.1:8765/chat"),
+            ("websocket-tls.pcapng", "wss://127.0.0.1:8766/chat"),
+        ],
+    )
+    def test_uri_tagged_and_messages_extracted(self, service, name, uri):
+        svc = service()
+        request = build_request(str(pathlib.Path(__file__).parent / "data" / name))
+        svc.execute(request)
+
+        uri_tags = set()
+        for section in request.result.sections:
+            uri_tags |= _collect_tags(section, "network.dynamic.uri")
+        extracted = {pathlib.Path(f["path"]).read_bytes() for f in request.task.extracted}
+
+        assert uri_tags == {uri}
+        assert {
+            b"hello websocket",
+            b"\x00\x01binary-payload\xff",
+            b"fragment-one|fragment-two|fragment-three",
+            b"\x01\x02frag-\x03\x04bin-\xfe\xff",
+        } <= extracted
+
+
+class TestAssemblylineServiceSectionLimit:
+    def _run(self, service, monkeypatch, conversations, config=None, rules=None):
+        extractor = _patch_extractor(monkeypatch, conversations)
+        extracted_streams = []
+        extractor.extract_stream = lambda conv: extracted_streams.append(conv.stream_id)
+
+        svc = service(config or {"max_conversation_sections": 2})
+        svc._rules = RuleSet([validate_rule(rule) for rule in rules or []])
+        request = build_request(str(pathlib.Path(__file__)), params={"extract_files": False})
+        svc.execute(request)
+        return request, extracted_streams
+
+    @staticmethod
+    def _sections(request):
+        conv_sections = [
+            s for section in request.result.sections for s in _conversation_sections(section)
+        ]
+        other = [s for s in _all_sections(request.result.sections) if "Other" in s.title_text]
+        return conv_sections, other
+
+    @pytest.fixture
+    def conversations(self):
+        conversations = [
+            _make_conversation(i, domains=[f"host{i}.example.net"], dst=f"93.184.216.{i}")
+            for i in range(1, 6)
+        ]
+        conversations[3].dst_port = 8080
+        return conversations
+
+    def test_conversations_over_limit_are_merged_into_one_section(
+        self, service, monkeypatch, conversations
+    ):
+        request, _ = self._run(service, monkeypatch, conversations)
+
+        conv_sections, (other,) = self._sections(request)
+        assert len(conv_sections) == 2
+        assert other.title_text == "Other conversations (3)"
+
+    def test_merged_section_lists_conversations_in_order_without_extracted_content(
+        self, service, monkeypatch, conversations
+    ):
+        request, _ = self._run(service, monkeypatch, conversations)
+
+        _, (other,) = self._sections(request)
+        assert other.body.splitlines() == [
+            "10.0.0.1:40000 -> 93.184.216.3:443 host3.example.net",
+            "10.0.0.1:40000 -> 93.184.216.4:8080 host4.example.net",
+            "10.0.0.1:40000 -> 93.184.216.5:443 host5.example.net",
+        ]
+
+    def test_merged_section_carries_tags_of_merged_conversations_only(
+        self, service, monkeypatch, conversations
+    ):
+        request, _ = self._run(service, monkeypatch, conversations)
+
+        _, (other,) = self._sections(request)
+        assert set(other.tags["network.dynamic.domain"]) == {
+            "host3.example.net",
+            "host4.example.net",
+            "host5.example.net",
+        }
+        assert set(other.tags["network.dynamic.ip"]) == {
+            "10.0.0.1",
+            "93.184.216.3",
+            "93.184.216.4",
+            "93.184.216.5",
+        }
+
+    def test_streams_are_extracted_only_for_sectioned_conversations(
+        self, service, monkeypatch, conversations
+    ):
+        _, extracted_streams = self._run(service, monkeypatch, conversations)
+
+        assert extracted_streams == [1, 2]
+
+    def test_safelisted_conversation_is_noted_in_list(self, service, monkeypatch, conversations):
+        rules = [{"name": "safe-rule", "action": SAFELIST, "domains": [r"host5\.example\.net"]}]
+
+        request, _ = self._run(service, monkeypatch, conversations, rules=rules)
+
+        _, (other,) = self._sections(request)
+        assert other.body.splitlines()[-1].endswith("[safelisted: safe-rule]")
+        assert other.body.count("safelisted") == 1
+
+    def test_heuristic_prefers_non_http_port(self, service, monkeypatch, conversations):
+        request, _ = self._run(service, monkeypatch, conversations)
+
+        _, (other,) = self._sections(request)
+        assert other.heuristic.heur_id == 2
+
+    def test_heuristic_is_unset_when_all_merged_are_safelisted(
+        self, service, monkeypatch, conversations
+    ):
+        rules = [{"name": "safe-rule", "action": SAFELIST, "domains": [r"host.*\.example\.net"]}]
+
+        request, _ = self._run(service, monkeypatch, conversations, rules=rules)
+
+        _, (other,) = self._sections(request)
+        assert other.heuristic is None
+
+    @pytest.mark.parametrize("limit", [0, 5, 10])
+    def test_no_merged_section_when_within_limit_or_disabled(
+        self, service, monkeypatch, conversations, limit
+    ):
+        request, _ = self._run(
+            service, monkeypatch, conversations, config={"max_conversation_sections": limit}
+        )
+
+        conv_sections, other = self._sections(request)
+        assert len(conv_sections) == 5
+        assert other == []
+
+    def test_many_targets_are_truncated_in_list(self, service, monkeypatch):
+        conv = _make_conversation(2, domains=[f"h{i}.example.net" for i in range(5)])
+
+        request, _ = self._run(
+            service,
+            monkeypatch,
+            [_make_conversation(1), conv],
+            config={"max_conversation_sections": 1},
+        )
+
+        _, (other,) = self._sections(request)
+        assert other.body.endswith("h0.example.net, h1.example.net, h2.example.net (+2 more)")
+
+
+class TestAssemblylineServiceIpHosts:
+    @pytest.mark.parametrize(
+        "host, ip",
+        [
+            ("203.0.113.7", "203.0.113.7"),
+            ("203.0.113.7:8080", "203.0.113.7"),
+            ("[2001:db8::7]:8080", "2001:db8::7"),
+            ("2001:db8::7", "2001:db8::7"),
+        ],
+    )
+    def test_ip_host_is_tagged_as_ip_not_domain(self, service, monkeypatch, host, ip):
+        conv = _make_conversation(1, dst="93.184.216.34")
+        conv.protocol = "http"
+        conv.dst_port = 80
+        conv.add_request(host, "/payload")
+        _patch_extractor(monkeypatch, [conv])
+        request = build_request(
+            str(pathlib.Path(__file__)), params={"extract_streams": False, "extract_files": False}
+        )
+
+        service().execute(request)
+
+        sections = _all_sections(request.result.sections)
+        domains = set().union(*(_collect_tags(s, "network.dynamic.domain") for s in sections))
+        ips = set().union(*(_collect_tags(s, "network.dynamic.ip") for s in sections))
+        uris = set().union(*(_collect_tags(s, "network.dynamic.uri") for s in sections))
+        assert domains == set()
+        assert ip in ips
+        assert uris == {f"http://{host}/payload"}
+
+    def test_domain_host_is_still_tagged_as_domain(self, service, monkeypatch):
+        conv = _make_conversation(1)
+        conv.protocol = "http"
+        conv.dst_port = 80
+        conv.add_request("example.net:8080", "/")
+        _patch_extractor(monkeypatch, [conv])
+        request = build_request(
+            str(pathlib.Path(__file__)), params={"extract_streams": False, "extract_files": False}
+        )
+
+        service().execute(request)
+
+        sections = _all_sections(request.result.sections)
+        domains = set().union(*(_collect_tags(s, "network.dynamic.domain") for s in sections))
+        assert domains == {"example.net:8080"}

@@ -4,8 +4,10 @@ import pytest
 from service.rules import DOMAIN, NO_SCORE, SAFELIST, URI, RuleSet, validate_rule
 
 
-def _rule(name="r1", action=SAFELIST, domains=None, uris=None):
+def _rule(name="r1", action=SAFELIST, domains=None, uris=None, match=None):
     doc = {"name": name, "action": action}
+    if match is not None:
+        doc["match"] = match
     if domains is not None:
         doc["domains"] = domains
     if uris is not None:
@@ -29,6 +31,10 @@ class TestValidateRule:
     def test_invalid_pattern_raises(self):
         with pytest.raises(ValueError, match="pattern"):
             validate_rule(_rule(domains=["(?=bad)"]))
+
+    def test_invalid_match_raises(self):
+        with pytest.raises(ValueError, match="match"):
+            validate_rule(_rule(domains=["example.com"], match="substring"))
 
     def test_valid_rule_compiles(self):
         rule = validate_rule(
@@ -102,6 +108,25 @@ class TestRuleSetMatch:
             rules.match(NO_SCORE, URI, "https://evil.net/https://cdn.example.net/static/app.js")
             is None
         )
+
+    @pytest.mark.parametrize(
+        "value",
+        ["example.com", "example.com.evil.net", "example.com/x"],
+    )
+    def test_prefix_rule_matches_value_starting_with_pattern(self, value):
+        rules = RuleSet([validate_rule(_rule(domains=[r"example\.com"], match="prefix"))])
+
+        assert rules.match(SAFELIST, DOMAIN, value) == "r1"
+
+    def test_prefix_rule_does_not_match_value_with_other_start(self):
+        rules = RuleSet([validate_rule(_rule(domains=[r"example\.com"], match="prefix"))])
+
+        assert rules.match(SAFELIST, DOMAIN, "evil-example.com") is None
+
+    def test_default_rule_does_not_match_prefix_only(self):
+        rules = RuleSet([validate_rule(_rule(domains=[r"example\.com"]))])
+
+        assert rules.match(SAFELIST, DOMAIN, "example.com.evil.net") is None
 
     def test_match_all_returns_only_matching_values(self, rules):
         result = rules.match_all(SAFELIST, DOMAIN, ["example.com", "other.com", "sub.example.com"])

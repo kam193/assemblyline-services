@@ -19,6 +19,8 @@ config:
   ignore_ips: "192.168.0.1"
   command_timeout: 30
   exfiltration_threshold_mb: 10
+  # Conversations beyond this number are listed in one 'Other conversations' section; 0 disables
+  max_conversation_sections: 30
   # Domains longer than this (chars) fire the 'Long dynamic domain' heuristic; 0 disables
   long_domain_threshold: 50
   # A TXT record longer than this (chars) and not matching a known benign pattern is suspicious; 0 disables
@@ -102,8 +104,9 @@ update_config:
   # Example source, a YAML file (or multi-doc YAML with "---" between rules) of:
   #   name: <unique rule name>
   #   action: safelist | no_score
-  #   domains: [<regex>, ...]   # matched with fullmatch against network.dynamic.domain (incl. TLS SNI)
-  #   uris: [<regex>, ...]      # matched with fullmatch against network.dynamic.uri
+  #   match: full | prefix     # optional, default full
+  #   domains: [<regex>, ...]   # matched with fullmatch (or prefix with `match: prefix`) against network.dynamic.domain (incl. TLS SNI)
+  #   uris: [<regex>, ...]      # matched with fullmatch (or prefix with `match: prefix`) against network.dynamic.uri
   # - uri: https://example.com/pcap-extractor-rules.yml
   #   name: sample_rules
 

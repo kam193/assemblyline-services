@@ -1,12 +1,15 @@
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Iterable
+from typing import Iterable, Iterator
 
 DEBUG = os.getenv("DEBUG", False)
 
@@ -22,7 +25,10 @@ UNITS_TABLE = {
     "TB": 1000**4,
 }
 
-IMPORTANT_PROTOCOLS = ("http2", "http", "tls", "tcp", "udp")
+IMPORTANT_PROTOCOLS = ("websocket", "http2", "http", "tls", "tcp", "udp")
+URI_PROTOCOLS = ("http", "http2", "websocket")
+
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 
 IP_STATS_TITLE = "IPv4 Conversations"
 TCP_STATS_TITLE = "TCP Conversations"
@@ -105,12 +111,48 @@ _FIELDS_TO_EXTRACT = [
     "dns.caa.value",
     "dns.naptr.replacement",
 ]
+# Only the last frame of a fragmented message carries the reassembled payload
+_WEBSOCKET_MESSAGE_FIELDS = [
+    "tcp.stream",
+    "websocket.payload.text",
+    "data.data",
+]
 TSHARK_ANALYSIS_COMMAND = [
     "-T",
     "ek",
 ]
 for f in _FIELDS_TO_EXTRACT:
     TSHARK_ANALYSIS_COMMAND += ["-e", f]
+
+
+@lru_cache(maxsize=4096)
+def _frame_info(frame_protocols: str) -> tuple[bool, str]:
+    """Return (has TLS layer, most specific important protocol or '')."""
+    layers = frame_protocols.split(":")
+    top = next((p for p in reversed(layers[1:]) if p in IMPORTANT_PROTOCOLS), "")
+    return "tls" in layers, top
+
+
+# Shared, bounded: the same few IPs repeat across thousands of conversations
+_ip_address = lru_cache(maxsize=65536)(ipaddress.ip_address)
+ip_text = lru_cache(maxsize=65536)(str)
+
+
+@lru_cache(maxsize=65536)
+def host_ip(host: str) -> ipaddress._IPAddressBase | None:
+    """Return the IP if an HTTP host (optionally with a port) is an IP literal."""
+    if host.startswith("["):
+        candidate = host[1:].split("]")[0]
+    elif host.count(":") == 1:
+        candidate = host.split(":")[0]
+    else:
+        candidate = host
+    if ":" not in candidate and not candidate.replace(".", "").isdigit():
+        return None
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
 
 
 def bytes_to_human(size: int) -> str:
@@ -125,7 +167,7 @@ def bytes_to_human(size: int) -> str:
     return f"{size:.2f} {selected_unit}"
 
 
-@dataclass
+@dataclass(slots=True)
 class ConversationStat:
     src_ip: ipaddress._IPAddressBase
     dst_ip: ipaddress._IPAddressBase
@@ -144,7 +186,7 @@ class ConversationStat:
         return bytes_to_human(self.bytes_received)
 
 
-@dataclass
+@dataclass(slots=True)
 class DnsQuery:
     name: str
     record_type: str
@@ -161,7 +203,7 @@ class DnsQuery:
         return [*self.ips, *self.domains, *self.texts]
 
 
-@dataclass
+@dataclass(slots=True)
 class Conversation:
     src_ip: ipaddress._IPAddressBase
     dst_ip: ipaddress._IPAddressBase
@@ -169,17 +211,28 @@ class Conversation:
     dst_port: int = None
     protocol: str = ""
     stream_id: int = None
+    tls: bool = False
 
-    hosts: list[str] = field(default_factory=list)
-    paths: list[str] = field(default_factory=list)
+    requests: dict[tuple[str, str], None] = field(default_factory=dict)
     snis: list[str] = field(default_factory=list)
     http2_substreams: int = 0
 
     data: list[dict | None] = field(default_factory=list)
 
+    def add_request(self, host: str, path: str):
+        self.requests[(host, path)] = None
+
+    @property
+    def hosts(self) -> list[str]:
+        return [host for host, _ in self.requests]
+
+    @property
+    def paths(self) -> list[str]:
+        return [path for _, path in self.requests]
+
     @property
     def domains(self) -> list[str]:
-        domains = list(self.hosts)
+        domains = list(dict.fromkeys(self.hosts))
         for sni in self.snis:
             if sni not in domains:
                 domains.append(sni)
@@ -195,20 +248,24 @@ class Conversation:
 
     @property
     def schema(self) -> str:
-        return "https" if self.dst_port == 443 else "http"
+        secure = self.tls or self.dst_port == 443
+        if self.protocol == "websocket":
+            return "wss" if secure else "ws"
+        return "https" if secure else "http"
 
     @property
     def uris(self) -> Iterable[str]:
-        if self.protocol in ["http", "http2"]:
-            for host, path in zip(self.hosts, self.paths):
+        if self.protocol in URI_PROTOCOLS:
+            for host, path in self.requests:
                 yield f"{self.schema}://{host}{path}"
         return []
 
     @property
     def description(self) -> str:
         base = f"-> {self.dst_ip}:{self.dst_port}"
-        if self.protocol in ["http", "http2"] and self.hosts:
-            return f"{base} {self.hosts[0]}{self.paths[0][:10]}..."
+        if self.protocol in URI_PROTOCOLS and self.requests:
+            host, path = next(iter(self.requests))
+            return f"{base} {host}{path[:10]}..."
         return base
 
     @classmethod
@@ -219,12 +276,13 @@ class Conversation:
         protocol = data.get("frame_protocols", [""])[0].split(":")[-1]
 
         conv = cls(
-            ipaddress.ip_address(data.get("ip_src", [""])[0]),
-            ipaddress.ip_address(data.get("ip_dst", [""])[0]),
+            _ip_address(data.get("ip_src", [""])[0]),
+            _ip_address(data.get("ip_dst", [""])[0]),
             int(data.get("tcp_srcport", [0])[0]),
             int(data.get("tcp_dstport", [0])[0]),
             stream_id=int(tcp_stream),
             protocol=protocol,
+            tls=_frame_info(data.get("frame_protocols", [""])[0])[0],
             data=[data] if DEBUG else [],
         )
 
@@ -232,14 +290,14 @@ class Conversation:
             headers = data.get("http2_header_name", [])
             values = data.get("http2_header_value", [])
             try:
-                conv.hosts = [values[headers.index(":authority")]]
-                conv.paths = [values[headers.index(":path")]]
+                conv.add_request(
+                    values[headers.index(":authority")], values[headers.index(":path")]
+                )
             except (ValueError, IndexError):
                 pass
 
         elif protocol == "http":
-            conv.hosts = [data.get("http_host", [""])[0]]
-            conv.paths = [data.get("http_request_uri", [""])[0]]
+            conv.add_request(data.get("http_host", [""])[0], data.get("http_request_uri", [""])[0])
 
         for sni in data.get("tls_handshake_extensions_server_name", []):
             if sni not in conv.snis:
@@ -252,22 +310,21 @@ class Conversation:
             data = data["layers"]
         if DEBUG:
             self.data.append(data)
-        protocol = ""
-        # protocol = data.get("frame_protocols", [""])[0].split(":")[-1]
-        for protocol in reversed(data.get("frame_protocols", [""])[0].split(":")[1:]):
-            if protocol in IMPORTANT_PROTOCOLS:
-                if self.protocol not in IMPORTANT_PROTOCOLS or IMPORTANT_PROTOCOLS.index(
-                    protocol
-                ) < IMPORTANT_PROTOCOLS.index(self.protocol):
-                    self.protocol = protocol
-                break
+        tls, protocol = _frame_info(data.get("frame_protocols", [""])[0])
+        self.tls = self.tls or tls
+        if protocol and (
+            self.protocol not in IMPORTANT_PROTOCOLS
+            or IMPORTANT_PROTOCOLS.index(protocol) < IMPORTANT_PROTOCOLS.index(self.protocol)
+        ):
+            self.protocol = protocol
 
         if protocol == "http2":
             headers = data.get("http2_header_name", [])
             values = data.get("http2_header_value", [])
             try:
-                self.hosts.append(values[headers.index(":authority")])
-                self.paths.append(values[headers.index(":path")])
+                self.add_request(
+                    values[headers.index(":authority")], values[headers.index(":path")]
+                )
             except (ValueError, IndexError):
                 pass
 
@@ -276,8 +333,9 @@ class Conversation:
 
         elif protocol == "http":
             if "http_host" in data:
-                self.hosts.append(data.get("http_host", [""])[0])
-                self.paths.append(data.get("http_request_uri", [""])[0])
+                self.add_request(
+                    data.get("http_host", [""])[0], data.get("http_request_uri", [""])[0]
+                )
 
         for sni in data.get("tls_handshake_extensions_server_name", []):
             if sni not in self.snis:
@@ -311,15 +369,7 @@ class Extractor:
             return ""
         return f"ip.addr not in {{{','.join([str(ip) for ip in self.ignore_ips])}}}"
 
-    def execute(
-        self,
-        command: list[str],
-        out_file: str = None,
-        no_packets_output=True,
-    ) -> str:
-        kwargs = {}
-        if out_file:
-            kwargs["stdout"] = open(out_file, "a")
+    def _full_command(self, command: list[str], no_packets_output: bool) -> list[str]:
         full_command = [
             self.tshark_path,
             "-r",
@@ -331,6 +381,65 @@ class Extractor:
             full_command.append("-q")
         full_command += command
         self.logger.debug("Executing tshark command: %s", full_command)
+        return full_command
+
+    def _check_exit(self, returncode: int, stderr: str, full_command: list[str]):
+        if returncode == 0:
+            return
+        self.logger.error("Error executing tshark command: %s", stderr)
+        if returncode == 137:
+            raise RuntimeError("Memory limit exceeded")
+        if UNSUPPORTED_CAPTURE_FORMAT_MSG in (stderr or ""):
+            raise UnsupportedCaptureFile(stderr)
+        raise RuntimeError("Error %d executing tshark command: %s", returncode, full_command)
+
+    def stream(self, command: list[str], no_packets_output=True) -> Iterator[str]:
+        """Yield tshark stdout line by line, so the output is never held in memory."""
+        full_command = self._full_command(command, no_packets_output)
+        timed_out = threading.Event()
+        with tempfile.TemporaryFile("w+") as stderr:
+            process = subprocess.Popen(
+                full_command,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                text=True,
+                shell=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+
+            def _kill():
+                timed_out.set()
+                process.kill()
+
+            timer = threading.Timer(self.timeout, _kill)
+            timer.start()
+            try:
+                for line in process.stdout:
+                    if timed_out.is_set():
+                        break
+                    yield line
+                returncode = process.wait()
+            finally:
+                timer.cancel()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdout.close()
+            if timed_out.is_set():
+                raise subprocess.TimeoutExpired(full_command, self.timeout)
+            stderr.seek(0)
+            self._check_exit(returncode, stderr.read(10_000), full_command)
+
+    def execute(
+        self,
+        command: list[str],
+        out_file: str = None,
+        no_packets_output=True,
+    ) -> str:
+        kwargs = {}
+        if out_file:
+            kwargs["stdout"] = open(out_file, "a")
+        full_command = self._full_command(command, no_packets_output)
         result = subprocess.run(
             full_command,
             capture_output=True if not out_file else False,
@@ -340,15 +449,7 @@ class Extractor:
             env={**os.environ, "LC_ALL": "C"},
             **kwargs,
         )
-        if result.returncode != 0:
-            self.logger.error("Error executing tshark command: %s", result.stderr)
-            if result.returncode == 137:
-                raise RuntimeError("Memory limit exceeded")
-            if UNSUPPORTED_CAPTURE_FORMAT_MSG in result.stderr:
-                raise UnsupportedCaptureFile(result.stderr)
-            raise RuntimeError(
-                "Error %d executing tshark command: %s", result.returncode, full_command
-            )
+        self._check_exit(result.returncode, result.stderr, full_command)
         return result.stdout if not out_file else out_file
 
     def _parse_dns(self, layers: dict):
@@ -360,9 +461,10 @@ class Extractor:
         for index, name in enumerate(names):
             code = types[index] if index < len(types) else ""
             record_type = DNS_RECORD_TYPES.get(code, f"TYPE{code}" if code else "UNKNOWN")
-            queries.append(
-                self._dns_queries.setdefault((name, record_type), DnsQuery(name, record_type))
-            )
+            query = self._dns_queries.get((name, record_type))
+            if query is None:
+                query = self._dns_queries[(name, record_type)] = DnsQuery(name, record_type)
+            queries.append(query)
 
         if layers.get("dns_flags_response", [""])[0].lower() not in _DNS_RESPONSE_FLAGS:
             return
@@ -409,8 +511,7 @@ class Extractor:
         for part in line.split():
             if not part:
                 continue
-            try:
-                float(part)
+            if _NUMBER.fullmatch(part):
                 if ignore_frames:
                     ignore_frames = False
                     continue
@@ -418,12 +519,11 @@ class Extractor:
                     received_size_parts.append(part)
                 else:
                     sent_size_parts.append(part)
-            except ValueError:
-                if not received_unit:
-                    received_unit = part
-                    ignore_frames = True
-                else:
-                    sent_unit = part
+            elif not received_unit:
+                received_unit = part
+                ignore_frames = True
+            else:
+                sent_unit = part
 
             if sent_unit:
                 break
@@ -451,8 +551,8 @@ class Extractor:
                 src_port, dst_port = int(src_port), int(dst_port)
             target.append(
                 ConversationStat(
-                    ipaddress.ip_address(src),
-                    ipaddress.ip_address(dst),
+                    _ip_address(src),
+                    _ip_address(dst),
                     sent,
                     received,
                     src_port,
@@ -469,8 +569,7 @@ class Extractor:
                 self._parse_stats_block(line_iter, self._tcp_stats, with_ports=True)
 
     def extract(self):
-        # TODO: stream lines from tshark?
-        result = self.execute(
+        lines = self.stream(
             TSHARK_ANALYSIS_COMMAND
             + [
                 "-Y",
@@ -482,16 +581,14 @@ class Extractor:
             ],
             no_packets_output=False,
         )
-        result = result.splitlines()
-        result_iter = iter(result)
-        for line in result_iter:
+        for line in lines:
             if line.startswith("="):
                 break
             if line.startswith('{"index":'):
                 continue
             self._parse_conversation_line(line)
 
-        self._parse_conversation_stats(result_iter)
+        self._parse_conversation_stats(lines)
 
     def extract_stream(self, conv: Conversation) -> str:
         if not conv.protocol:
@@ -511,6 +608,11 @@ class Extractor:
                     out_file=out_file,
                 )
                 substream += 1
+        elif conv.protocol == "websocket":
+            self.execute(
+                ["-z", f"follow,websocket,ascii,{conv.stream_id}"],
+                out_file=out_file,
+            )
         else:
             self.execute(
                 ["-z", f"follow,{conv.protocol},ascii,{conv.follow_filter}"],
@@ -536,32 +638,45 @@ class Extractor:
         return self._stats
 
     def stats_excluding(self, stream_ids: Iterable[int]) -> list[ConversationStat]:
-        stats = [replace(stat) for stat in self._stats]
+        stream_ids = list(stream_ids)
+        stats = list(self._stats)
+        if not stream_ids:
+            return stats
+
+        tcp_by_endpoints = {}
+        for tcp_stat in self._tcp_stats:
+            endpoints = frozenset(
+                ((tcp_stat.src_ip, tcp_stat.src_port), (tcp_stat.dst_ip, tcp_stat.dst_port))
+            )
+            tcp_by_endpoints.setdefault(endpoints, tcp_stat)
+        position_by_pair = {}
+        for position, stat in enumerate(stats):
+            position_by_pair.setdefault((stat.src_ip, stat.dst_ip), position)
+            position_by_pair.setdefault((stat.dst_ip, stat.src_ip), position)
+
+        copied = set()
         for stream_id in stream_ids:
             conv = self._conversations.get(("tcp", stream_id))
             if not conv:
                 continue
-            endpoints = {(conv.src_ip, conv.src_port), (conv.dst_ip, conv.dst_port)}
-            tcp_stat = next(
-                (
-                    t
-                    for t in self._tcp_stats
-                    if {(t.src_ip, t.src_port), (t.dst_ip, t.dst_port)} == endpoints
-                ),
-                None,
+            tcp_stat = tcp_by_endpoints.get(
+                frozenset(((conv.src_ip, conv.src_port), (conv.dst_ip, conv.dst_port)))
             )
             if not tcp_stat:
                 continue
-            for stat in stats:
-                if (stat.src_ip, stat.dst_ip) == (tcp_stat.src_ip, tcp_stat.dst_ip):
-                    sent, received = tcp_stat.bytes_sent, tcp_stat.bytes_received
-                elif (stat.src_ip, stat.dst_ip) == (tcp_stat.dst_ip, tcp_stat.src_ip):
-                    sent, received = tcp_stat.bytes_received, tcp_stat.bytes_sent
-                else:
-                    continue
-                stat.bytes_sent = max(0, stat.bytes_sent - sent)
-                stat.bytes_received = max(0, stat.bytes_received - received)
-                break
+            position = position_by_pair.get((tcp_stat.src_ip, tcp_stat.dst_ip))
+            if position is None:
+                continue
+            if position not in copied:
+                stats[position] = replace(stats[position])
+                copied.add(position)
+            stat = stats[position]
+            if stat.src_ip == tcp_stat.src_ip:
+                sent, received = tcp_stat.bytes_sent, tcp_stat.bytes_received
+            else:
+                sent, received = tcp_stat.bytes_received, tcp_stat.bytes_sent
+            stat.bytes_sent = max(0, stat.bytes_sent - sent)
+            stat.bytes_received = max(0, stat.bytes_received - received)
         return stats
 
     def get_files(self, skip_streams: list = None) -> Iterable[str]:
@@ -580,6 +695,36 @@ class Extractor:
         self.execute(params)
         for file in os.listdir(out_dir):
             yield os.path.join(out_dir, file)
+
+    def get_websocket_messages(self, skip_streams: list = None) -> Iterable[str]:
+        """Yield files with unmasked, reassembled messages."""
+        filters = ["websocket", self._ignored_filter()]
+        if skip_streams:
+            filters.append(f"tcp.stream not in {{{','.join([str(s) for s in skip_streams])}}}")
+
+        command = ["-T", "ek", "-Y", " and ".join(filter(None, filters))]
+        for field_name in _WEBSOCKET_MESSAGE_FIELDS:
+            command += ["-e", field_name]
+
+        out_dir = tempfile.mkdtemp(prefix="websocket_")
+        seen = set()
+        for line in self.stream(command, no_packets_output=False):
+            if line.startswith('{"index":'):
+                continue
+            layers = json.loads(line).get("layers", {})
+            stream = layers.get("tcp_stream", ["0"])[0]
+            messages = [
+                (text.encode(), "txt") for text in layers.get("websocket_payload_text", [])
+            ] + [(bytes.fromhex(blob), "bin") for blob in layers.get("data_data", [])]
+            for payload, extension in messages:
+                digest = hashlib.sha256(payload).hexdigest()
+                if not payload or digest in seen:
+                    continue
+                seen.add(digest)
+                path = os.path.join(out_dir, f"stream{stream}_{digest[:16]}.{extension}")
+                with open(path, "wb") as f:
+                    f.write(payload)
+                yield path
 
     def get_iocs(self) -> tuple[set[str], set[str], set[str]]:
         ips, domains, uris = set(), set(self.dns_domains), set()

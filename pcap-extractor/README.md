@@ -31,6 +31,7 @@ A TCP conversation can be excluded from scoring/extraction through three mechani
    ```yaml
    name: windows-update          # unique within the source
    action: safelist | no_score
+   match: full | prefix          # optional, default full
    domains: ["<regex>", ...]     # matched with fullmatch, against domain incl. TLS SNI
    uris: ["<regex>", ...]        # matched with fullmatch, against the full URI
    ```
@@ -39,14 +40,22 @@ A TCP conversation can be excluded from scoring/extraction through three mechani
    separated by `---`. Patterns are compiled with [RE2](https://github.com/google/re2) - no lookaround or
    backreferences.
 
-   `fullmatch` is anchored at both ends, so a subdomain needs to be written explicitly, e.g.
-   `(?:.+\.)?example\.com` to match both `example.com` and `sub.example.com`.
+   By default `fullmatch` is anchored at both ends, so a subdomain needs to be written
+   explicitly, e.g. `(?:.+\.)?example\.com` to match both `example.com` and `sub.example.com`.
+
+   Optional `match: prefix` switches the rule to a prefix match (anchored at the start only).
+   In this mode `example\.com` also matches `example.com.evil.net`.
 
    - `safelist`: the conversation is safelisted if all its domains match, or all its URIs
      match.
    - `no_score`: the conversation is non-scoring if all its domains match, or all its URIs
      match.
    - A safelist match (system or rule) always takes priority over a non-scoring one.
+
+## Limiting result size
+
+Only the first `max_conversation_sections` TCP conversations (default 30, `0` disables the limit) get
+their own result section with a data flow sample. Files are still extracted from all conversations.
 
 ## Dealing with timeouts
 

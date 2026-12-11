@@ -3,7 +3,9 @@ import ipaddress
 import os
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from threading import RLock
+from typing import Iterator
 
 from assemblyline_v4_service.common.base import ServiceBase
 from assemblyline_v4_service.common.request import ServiceRequest
@@ -17,7 +19,14 @@ from assemblyline_v4_service.common.result import (
 )
 from assemblyline_v4_service.common.task import MaxExtractedExceeded
 
-from .extractor import Extractor, UnsupportedCaptureFile, bytes_to_human
+from .extractor import (
+    Conversation,
+    Extractor,
+    UnsupportedCaptureFile,
+    bytes_to_human,
+    host_ip,
+    ip_text,
+)
 from .rules import DOMAIN, NO_SCORE, SAFELIST, URI, RuleSet
 
 CHUNK_SIZE = 1000
@@ -30,6 +39,101 @@ BENIGN_TXT = re.compile(
     r"_k2n1y4vw3qtb4skdx9e7dxt97qrmmq9)",
     re.IGNORECASE,
 )
+
+
+MAX_LISTED_TARGETS = 3
+TAG_IP = "network.dynamic.ip"
+TAG_DOMAIN = "network.dynamic.domain"
+TAG_URI = "network.dynamic.uri"
+HEURISTIC_EXTERNAL_HTTP = 1
+HEURISTIC_NON_HTTP_PORT = 2
+
+
+@dataclass(slots=True)
+class _Lookups:
+    safelisted_tags: dict
+    rule_safelisted_domains: dict
+    rule_safelisted_uris: dict
+    rule_no_score_domains: dict
+    rule_no_score_uris: dict
+
+
+@dataclass(slots=True)
+class _Verdict:
+    source_local: bool
+    destination_local: bool
+    src_text: str
+    dst_text: str
+    safelisted: bool = False
+    non_scoring: bool = False
+    safelist_reason: str | None = None
+
+
+class _TagBag:
+    """Deduplicating tag collector; section.add_tag scans a list per call (quadratic)."""
+
+    def __init__(self):
+        self._tags: dict[str, dict[str, None]] = {}
+
+    def add(self, tag_type: str, value: str):
+        if value:
+            self._tags.setdefault(tag_type, {})[value] = None
+
+    def update(self, tags: Iterator[tuple[str, str]]):
+        for tag_type, value in tags:
+            self.add(tag_type, value)
+
+    def as_dict(self) -> dict[str, list[str]]:
+        return {tag_type: list(values) for tag_type, values in self._tags.items()}
+
+
+class _MergedConversations:
+    """Conversations over the section limit: one body line each, tags deduplicated."""
+
+    def __init__(self):
+        self._lines: list[str] = []
+        self._tags = _TagBag()
+        self._heuristic: int | None = None
+
+    @staticmethod
+    def _line(conv: Conversation, verdict: _Verdict) -> str:
+        line = f"{verdict.src_text}:{conv.src_port} -> {verdict.dst_text}:{conv.dst_port}"
+        targets = list(conv.uris) or conv.domains
+        if targets:
+            line += " " + ", ".join(targets[:MAX_LISTED_TARGETS])
+            if len(targets) > MAX_LISTED_TARGETS:
+                line += f" (+{len(targets) - MAX_LISTED_TARGETS} more)"
+        if verdict.safelisted:
+            reason = f": {verdict.safelist_reason}" if verdict.safelist_reason else ""
+            line += f" [safelisted{reason}]"
+        return line
+
+    def add(
+        self,
+        conv: Conversation,
+        verdict: _Verdict,
+        tags: Iterator[tuple[str, str]],
+        heuristic: int | None,
+    ):
+        self._lines.append(self._line(conv, verdict))
+        self._tags.update(tags)
+        if heuristic and (self._heuristic is None or heuristic == HEURISTIC_NON_HTTP_PORT):
+            self._heuristic = heuristic
+
+    def section(self) -> ResultTextSection:
+        section = ResultTextSection(
+            f"Other conversations ({len(self._lines)})",
+            body="\n".join(self._lines),
+            tags=self._tags.as_dict(),
+            auto_collapse=True,
+            zeroize_on_tag_safe=True,
+        )
+        if self._heuristic:
+            section.set_heuristic(self._heuristic)
+        return section
+
+    def __bool__(self) -> bool:
+        return bool(self._lines)
 
 
 class AssemblylineService(ServiceBase):
@@ -45,15 +149,20 @@ class AssemblylineService(ServiceBase):
 
     def _load_config(self):
         self.local_networks = []
+        self._local_ranges: list[tuple[int, int, int]] = []
         self.ignore_ips = []
-        self.no_score_domains: list[str] = []
+        self.no_score_domains: set[str] = set()
         self.no_score_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
 
         # Local - do not tag IPs from these networks
         local_networks = self.config.get("local_networks", "").split(",")
         if local_networks:
             for network in local_networks:
-                self.local_networks.append(ipaddress.ip_network(network))
+                parsed = ipaddress.ip_network(network)
+                self.local_networks.append(parsed)
+                self._local_ranges.append(
+                    (parsed.version, int(parsed.network_address), int(parsed.netmask))
+                )
 
         # Ignore - ignore traffic to these IPs
         ignore_ips = self.config.get("ignore_ips", "").split(",")
@@ -63,7 +172,7 @@ class AssemblylineService(ServiceBase):
 
         # No score domains - do not set heuristics for these domains
         self.no_score_domains = self.config.get("no_score_domains", "").split(",") or []
-        self.no_score_domains = [domain.strip() for domain in self.no_score_domains]
+        self.no_score_domains = {domain.strip() for domain in self.no_score_domains}
         # No score IPs - do not set heuristics for these IPs
         no_score_ips = self.config.get("no_score_ips", "").split(",") or []
         for ip in no_score_ips:
@@ -72,6 +181,7 @@ class AssemblylineService(ServiceBase):
 
         self.command_timeout = int(self.config.get("command_timeout", 30))
         self.exfiltration_threshold = int(self.config.get("exfiltration_threshold_mb", 10)) * 10**6
+        self.max_conversation_sections = int(self.config.get("max_conversation_sections", 30))
         self.long_domain_threshold = int(self.config.get("long_domain_threshold", 50))
         self.txt_max_length = int(self.config.get("txt_max_length", 150))
         self.txt_queries_threshold = int(self.config.get("txt_queries_threshold", 5))
@@ -86,43 +196,159 @@ class AssemblylineService(ServiceBase):
         self.log.info(f"{self.service_attributes.name} service started")
 
     def _is_local_network(self, ip: ipaddress.IPv4Address) -> bool:
-        for network in self.local_networks:
-            if ip in network:
-                return True
-        return False
+        value, version = int(ip), ip.version
+        return any(
+            version == net_version and value & mask == network
+            for net_version, network, mask in self._local_ranges
+        )
 
     def _read_stream_sample(self, stream_file: str) -> str:
         with open(stream_file, "r") as f:
             return f.read(5000)
 
     def _exist_safelisted_tags(self, tag_map: dict) -> dict:
-        # TODO: request bulk safelist check
-        # Based on the badlist implementation from assemblyline-common
-        # safelist_ds = self.api_interface.safelist_client.datastore.safelist
-
-        # lookup_keys = []
-        # for tag_type, tag_values in tag_map.items():
-        #     for tag_value in tag_values:
-        #         lookup_keys.append(
-        #             hashlib.sha256(f"{tag_type}: {tag_value}".encode("utf8")).hexdigest()
-        #         )
-
-        # results = defaultdict(list)
-        # for key_chunk in chunk(lookup_keys, CHUNK_SIZE):
-        #     result_chunk = safelist_ds.search(
-        #         "*", fl="*", rows=CHUNK_SIZE, as_obj=False, key_space=key_chunk
-        #     )["items"]
-        #     for item in result_chunk:
-        #         results[item["tag"]["type"]].append(item["tag"]["value"])
-
-        results = defaultdict(list)
+        # AL offers no bulk lookup for single values: one request per value, results as sets
+        results = defaultdict(set)
         for tag_type, tag_values in tag_map.items():
             for tag_value in tag_values:
                 qhash = hashlib.sha256(f"{tag_type}: {tag_value}".encode("utf8")).hexdigest()
                 if self.api_interface.lookup_safelist(qhash):
-                    results[tag_type].append(tag_value)
+                    results[tag_type].add(tag_value)
 
         return results
+
+    def _verdict(self, conv: Conversation, lookups: _Lookups) -> _Verdict:
+        verdict = _Verdict(
+            source_local=self._is_local_network(conv.src_ip),
+            destination_local=self._is_local_network(conv.dst_ip),
+            src_text=ip_text(conv.src_ip),
+            dst_text=ip_text(conv.dst_ip),
+        )
+        if not verdict.destination_local:
+            if verdict.dst_text in lookups.safelisted_tags[TAG_IP]:
+                verdict.safelisted = True
+            if conv.dst_ip in self.no_score_ips:
+                verdict.non_scoring = True
+
+        domains = conv.domains
+        if not domains:
+            return verdict
+
+        conv_uris = list(conv.uris)
+        safelisted_domains = lookups.safelisted_tags[TAG_DOMAIN]
+        safelisted_uris = lookups.safelisted_tags[TAG_URI]
+        if not verdict.safelisted and all(domain in safelisted_domains for domain in domains):
+            verdict.safelisted = True
+        if not verdict.safelisted and all(
+            domain in lookups.rule_safelisted_domains for domain in domains
+        ):
+            verdict.safelisted = True
+            verdict.safelist_reason = lookups.rule_safelisted_domains[domains[0]]
+        if (
+            not verdict.safelisted
+            and conv_uris
+            and all(uri in safelisted_uris for uri in conv_uris)
+        ):
+            verdict.safelisted = True
+        if (
+            not verdict.safelisted
+            and conv_uris
+            and all(uri in lookups.rule_safelisted_uris for uri in conv_uris)
+        ):
+            verdict.safelisted = True
+            verdict.safelist_reason = lookups.rule_safelisted_uris[conv_uris[0]]
+        if all(domain in lookups.rule_no_score_domains for domain in domains):
+            verdict.non_scoring = True
+        if conv_uris and all(uri in lookups.rule_no_score_uris for uri in conv_uris):
+            verdict.non_scoring = True
+        if any(domain in self.no_score_domains for domain in domains):
+            verdict.non_scoring = True
+        return verdict
+
+    def _host_tag(self, host: str) -> tuple[str, str] | None:
+        if ip := host_ip(host):
+            return None if self._is_local_network(ip) else (TAG_IP, ip_text(ip))
+        return TAG_DOMAIN, host
+
+    def _tags(self, conv: Conversation, verdict: _Verdict) -> Iterator[tuple[str, str]]:
+        if not verdict.source_local:
+            yield TAG_IP, verdict.src_text
+        if not verdict.destination_local:
+            yield TAG_IP, verdict.dst_text
+        hosts = conv.hosts
+        for host, uri in zip(hosts, conv.uris):
+            if tag := self._host_tag(host):
+                yield tag
+            yield TAG_URI, uri
+        for domain in conv.domains:
+            if domain not in hosts and (tag := self._host_tag(domain)):
+                yield tag
+
+    @staticmethod
+    def _heuristic(
+        conv: Conversation,
+        verdict: _Verdict,
+        score_non_http_port: bool,
+        score_external_http: bool,
+    ) -> int | None:
+        if verdict.safelisted or verdict.non_scoring:
+            return None
+        if not conv.is_http and score_non_http_port:
+            return HEURISTIC_NON_HTTP_PORT
+        if (not verdict.source_local or not verdict.destination_local) and score_external_http:
+            return HEURISTIC_EXTERNAL_HTTP
+        return None
+
+    def _conversation_section(
+        self,
+        conv: Conversation,
+        verdict: _Verdict,
+        heuristic: int | None,
+        request: ServiceRequest,
+        extractor: Extractor,
+        extract_streams: bool,
+    ) -> ResultTextSection:
+        tags = _TagBag()
+        tags.update(self._tags(conv, verdict))
+        section = ResultTextSection(
+            f"{conv.protocol.upper()} {conv.description}",
+            tags=tags.as_dict(),
+            auto_collapse=True,
+            zeroize_on_tag_safe=True,
+        )
+        section.add_line(
+            f"{verdict.src_text}:{conv.src_port} -> {verdict.dst_text}:{conv.dst_port}"
+        )
+        section.add_line(f"TCP stream ID: {conv.stream_id}")
+
+        if verdict.safelisted:
+            reason = (
+                f" (matched rule: {verdict.safelist_reason})" if verdict.safelist_reason else ""
+            )
+            section.add_line(f"Skipping data extractions for the safelisted conversation{reason}")
+            return section
+
+        if heuristic:
+            section.set_heuristic(heuristic)
+
+        if extract_streams:
+            if stream_file := extractor.extract_stream(conv):
+                flow_section = ResultMemoryDumpSection("Data flow sample")
+                flow_section.add_line(self._read_stream_sample(stream_file))
+                section.add_subsection(flow_section)
+                request.add_supplementary(
+                    stream_file,
+                    os.path.basename(stream_file),
+                    f"Data flow with {conv.description}",
+                )
+            else:
+                section.add_line("No data flow sample available, try increase limits")
+
+        if DEBUG:
+            details = ResultJSONSection("Conversation debugging details")
+            details.set_json(conv.data or [])
+            section.add_subsection(details)
+        return section
 
     def execute(self, request: ServiceRequest) -> None:
         result = Result()
@@ -173,117 +399,45 @@ class AssemblylineService(ServiceBase):
         rule_safelisted_uris = rules.match_all(SAFELIST, URI, uris)
         rule_no_score_domains = rules.match_all(NO_SCORE, DOMAIN, domains)
         rule_no_score_uris = rules.match_all(NO_SCORE, URI, uris)
+        lookups = _Lookups(
+            safelisted_tags,
+            rule_safelisted_domains,
+            rule_safelisted_uris,
+            rule_no_score_domains,
+            rule_no_score_uris,
+        )
         safelisted_tcp_streams = []
         non_scoring_tcp_streams = []
+        merged = _MergedConversations()
 
         tcp_section.add_line(f"Found {len(extractor.conversations)} TCP conversations")
-        for conv in extractor.conversations:
-            is_safelisted = False
-            is_non_scoring = False
-            safelist_reason = None
-
-            protocol = conv.protocol.upper()
-            conversation_section = ResultTextSection(
-                f"{protocol} {conv.description}", auto_collapse=True, zeroize_on_tag_safe=True
-            )
-            conversation_section.add_line(
-                f"{conv.src_ip}:{conv.src_port} -> {conv.dst_ip}:{conv.dst_port}"
-            )
-            conversation_section.add_line(f"TCP stream ID: {conv.stream_id}")
-
-            source_local = self._is_local_network(conv.src_ip)
-            destination_local = self._is_local_network(conv.dst_ip)
-            if not source_local:
-                conversation_section.add_tag("network.dynamic.ip", conv.src_ip)
-            if not destination_local:
-                conversation_section.add_tag("network.dynamic.ip", conv.dst_ip)
-                if str(conv.dst_ip) in safelisted_tags["network.dynamic.ip"]:
-                    is_safelisted = True
-                if conv.dst_ip in self.no_score_ips:
-                    is_non_scoring = True
-
-            if conv.domains:
-                conv_uris = list(conv.uris)
-                if not is_safelisted and all(
-                    domain in safelisted_tags["network.dynamic.domain"] for domain in conv.domains
-                ):
-                    is_safelisted = True
-                if not is_safelisted and all(
-                    domain in rule_safelisted_domains for domain in conv.domains
-                ):
-                    is_safelisted = True
-                    safelist_reason = rule_safelisted_domains[conv.domains[0]]
-                if (
-                    not is_safelisted
-                    and conv_uris
-                    and all(uri in safelisted_tags["network.dynamic.uri"] for uri in conv_uris)
-                ):
-                    is_safelisted = True
-                if (
-                    not is_safelisted
-                    and conv_uris
-                    and all(uri in rule_safelisted_uris for uri in conv_uris)
-                ):
-                    is_safelisted = True
-                    safelist_reason = rule_safelisted_uris[conv_uris[0]]
-                if all(domain in rule_no_score_domains for domain in conv.domains):
-                    is_non_scoring = True
-                if conv_uris and all(uri in rule_no_score_uris for uri in conv_uris):
-                    is_non_scoring = True
-                for host, uri in zip(conv.hosts, conv_uris):
-                    conversation_section.add_tag("network.dynamic.domain", host)
-                    conversation_section.add_tag("network.dynamic.uri", uri)
-                for domain in conv.domains:
-                    if domain not in conv.hosts:
-                        conversation_section.add_tag("network.dynamic.domain", domain)
-                    if domain in self.no_score_domains:
-                        is_non_scoring = True
-
-            if not is_safelisted:
-                if not conv.is_http and score_non_http_port and not is_non_scoring:
-                    conversation_section.set_heuristic(2)
-                elif (
-                    (not source_local or not destination_local)
-                    and score_external_http
-                    and not is_non_scoring
-                ):
-                    conversation_section.set_heuristic(1)
-
-                if extract_streams:
-                    if stream_file := extractor.extract_stream(conv):
-                        flow_section = ResultMemoryDumpSection("Data flow sample")
-                        flow_section.add_line(self._read_stream_sample(stream_file))
-                        conversation_section.add_subsection(flow_section)
-                        request.add_supplementary(
-                            stream_file,
-                            os.path.basename(stream_file),
-                            f"Data flow with {conv.description}",
-                        )
-                    else:
-                        conversation_section.add_line(
-                            "No data flow sample available, try increase limits"
-                        )
-
-                if DEBUG:
-                    details = ResultJSONSection("Conversation debugging details")
-                    details.set_json(conv.data or [])
-                    conversation_section.add_subsection(details)
+        for index, conv in enumerate(extractor.conversations):
+            verdict = self._verdict(conv, lookups)
+            heuristic = self._heuristic(conv, verdict, score_non_http_port, score_external_http)
+            if self.max_conversation_sections and index >= self.max_conversation_sections:
+                merged.add(conv, verdict, self._tags(conv, verdict), heuristic)
             else:
-                reason = f" (matched rule: {safelist_reason})" if safelist_reason else ""
-                conversation_section.add_line(
-                    f"Skipping data extractions for the safelisted conversation{reason}"
+                tcp_section.add_subsection(
+                    self._conversation_section(
+                        conv, verdict, heuristic, request, extractor, extract_streams
+                    )
                 )
+
+            if verdict.safelisted:
                 safelisted_tcp_streams.append(conv.stream_id)
-
-            if is_non_scoring and not is_safelisted:
+            elif verdict.non_scoring:
                 non_scoring_tcp_streams.append(conv.stream_id)
-
-            tcp_section.add_subsection(conversation_section)
+        if merged:
+            tcp_section.add_subsection(merged.section())
 
         if extract_files:
             try:
                 for file in extractor.get_files(safelisted_tcp_streams):
                     request.add_extracted(file, os.path.basename(file), "File extracted from PCAP")
+                for message in extractor.get_websocket_messages(safelisted_tcp_streams):
+                    request.add_extracted(
+                        message, os.path.basename(message), "WebSocket message from PCAP"
+                    )
             except MaxExtractedExceeded:
                 self.log.warning("Exceeded max extracted files")
 
@@ -295,17 +449,20 @@ class AssemblylineService(ServiceBase):
         stats_section = ResultTextSection(stats_title)
 
         total_sent = 0
+        stats_lines = []
         for conv in extractor.stats_excluding(excluded_streams):
-            if str(conv.dst_ip) in safelisted_tags["network.dynamic.ip"]:
+            if ip_text(conv.dst_ip) in safelisted_tags[TAG_IP]:
                 continue
             if not self.exfiltration_count_no_score and conv.dst_ip in self.no_score_ips:
                 continue
             if not conv.bytes_sent and not conv.bytes_received:
                 continue
-            stats_section.add_line(
-                f"Remote {conv.dst_ip}: sent: {conv.sent_human}, received: {conv.received_human}"
+            stats_lines.append(
+                f"Remote {ip_text(conv.dst_ip)}: sent: {conv.sent_human}, "
+                f"received: {conv.received_human}"
             )
             total_sent += conv.bytes_sent
+        stats_section.add_lines(stats_lines)
 
         if self.exfiltration_threshold and total_sent > self.exfiltration_threshold:
             stats_section.set_heuristic(3)
@@ -314,6 +471,7 @@ class AssemblylineService(ServiceBase):
             )
 
         dns_section = ResultTableSection("DNS queries")
+        dns_tags = _TagBag()
         for query in extractor.dns_queries:
             if (
                 query.name in safelisted_tags["network.dynamic.domain"]
@@ -327,11 +485,12 @@ class AssemblylineService(ServiceBase):
                     Answer="\n".join(query.answers) if query.answered else "no answer",
                 )
             )
-            dns_section.add_tag("network.dynamic.domain", query.name)
+            dns_tags.add(TAG_DOMAIN, query.name)
             for ip in query.ips:
-                dns_section.add_tag("network.static.ip", ip)
+                dns_tags.add("network.static.ip", ip)
             for domain in query.domains:
-                dns_section.add_tag("network.static.domain", domain)
+                dns_tags.add("network.static.domain", domain)
+        dns_section.tags.update(dns_tags.as_dict())
 
         txt_section = ResultTextSection("Suspicious TXT records")
         txt_queries = [
@@ -357,6 +516,8 @@ class AssemblylineService(ServiceBase):
             main_section.add_subsection(txt_section)
 
         long_domains_section = ResultTextSection("Long dynamic domains")
+        long_domain_tags = _TagBag()
+        long_domain_lines = []
         if self.long_domain_threshold:
             for domain in sorted(domains):
                 if (
@@ -367,8 +528,10 @@ class AssemblylineService(ServiceBase):
                     or domain in self.no_score_domains
                 ):
                     continue
-                long_domains_section.add_line(f"{domain} ({len(domain)} chars)")
-                long_domains_section.add_tag("network.dynamic.domain", domain)
+                long_domain_lines.append(f"{domain} ({len(domain)} chars)")
+                long_domain_tags.add(TAG_DOMAIN, domain)
+            long_domains_section.add_lines(long_domain_lines)
+            long_domains_section.tags.update(long_domain_tags.as_dict())
             if long_domains_section.body:
                 long_domains_section.set_heuristic(4)
 

@@ -1,9 +1,18 @@
 import ipaddress
 import json
 import pathlib
+import random
+import subprocess
+from dataclasses import replace
 
 import pytest
-from service.extractor import Conversation, Extractor, UnsupportedCaptureFile
+from service.extractor import (
+    UNSUPPORTED_CAPTURE_FORMAT_MSG,
+    Conversation,
+    ConversationStat,
+    Extractor,
+    UnsupportedCaptureFile,
+)
 
 
 def _layer(
@@ -123,6 +132,163 @@ class TestConversationUris:
         conv = Conversation.from_dict(_layer(sni="sni.example.com"))
 
         assert list(conv.uris) == []
+
+
+DATA_DIR = pathlib.Path(__file__).parent / "data"
+WEBSOCKET_CAPTURES = [
+    pytest.param("websocket.pcap", "ws://127.0.0.1:8765/chat", False, id="plain"),
+    pytest.param("websocket-tls.pcapng", "wss://127.0.0.1:8766/chat", True, id="tls"),
+]
+WEBSOCKET_MESSAGES = {
+    b"hello websocket",
+    b"\x00\x01binary-payload\xff",
+    b"fragment-one|fragment-two|fragment-three",
+    b"\x01\x02frag-\x03\x04bin-\xfe\xff",
+}
+
+
+class TestConversationWebsocket:
+    @pytest.mark.parametrize(
+        "layers, port, scheme",
+        [
+            ("eth:ethertype:ip:tcp", "8765", "ws"),
+            ("eth:ethertype:ip:tcp:tls", "8766", "wss"),
+        ],
+    )
+    def test_upgrade_then_frame_gives_websocket_uri(self, layers, port, scheme):
+        conv = Conversation.from_dict(
+            _layer(
+                protocols=f"{layers}:http",
+                dport=port,
+                http_host=f"example.com:{port}",
+                http_uri="/chat",
+            )
+        )
+        conv.update(_layer(protocols=f"{layers}:http:websocket:data", dport=port))
+
+        assert conv.protocol == "websocket"
+        assert list(conv.uris) == [f"{scheme}://example.com:{port}/chat"]
+
+    def test_tls_on_non_standard_port_gives_https(self):
+        conv = Conversation.from_dict(
+            _layer(
+                protocols="eth:ethertype:ip:tcp:tls:http",
+                dport="8443",
+                http_host="example.com",
+                http_uri="/",
+            )
+        )
+
+        assert list(conv.uris) == ["https://example.com/"]
+
+
+class TestExtractorWebsocket:
+    @pytest.mark.parametrize("name, uri, tls", WEBSOCKET_CAPTURES)
+    def test_conversation_detected_with_uri(self, name, uri, tls):
+        extractor = Extractor(str(DATA_DIR / name))
+        extractor.extract()
+
+        (conv,) = extractor.conversations
+        assert conv.protocol == "websocket"
+        assert conv.tls is tls
+        assert list(conv.uris) == [uri]
+
+    @pytest.mark.parametrize("name, uri, tls", WEBSOCKET_CAPTURES)
+    def test_messages_extracted_unmasked_reassembled_and_deduplicated(self, name, uri, tls):
+        extractor = Extractor(str(DATA_DIR / name))
+
+        contents = [pathlib.Path(p).read_bytes() for p in extractor.get_websocket_messages()]
+
+        assert sorted(contents) == sorted(WEBSOCKET_MESSAGES)
+
+    @pytest.mark.parametrize("name, uri, tls", WEBSOCKET_CAPTURES)
+    def test_skipped_stream_yields_no_messages(self, name, uri, tls):
+        extractor = Extractor(str(DATA_DIR / name))
+
+        assert list(extractor.get_websocket_messages(skip_streams=[0])) == []
+
+    @pytest.mark.parametrize("name, uri, tls", WEBSOCKET_CAPTURES)
+    def test_stream_contains_messages(self, name, uri, tls):
+        extractor = Extractor(str(DATA_DIR / name))
+        extractor.extract()
+        (conv,) = extractor.conversations
+
+        stream = pathlib.Path(extractor.extract_stream(conv)).read_text(errors="replace")
+
+        assert "hello websocket" in stream
+
+
+class TestConversationRequests:
+    def test_repeated_request_is_stored_once(self):
+        conv = Conversation.from_dict(
+            _layer(protocols="eth:ethertype:ip:tcp:http", dport="80", http_host="a.com")
+        )
+        for _ in range(3):
+            conv.update(
+                _layer(protocols="eth:ethertype:ip:tcp:http", dport="80", http_host="a.com")
+            )
+        conv.update(
+            _layer(
+                protocols="eth:ethertype:ip:tcp:http",
+                dport="80",
+                http_host="a.com",
+                http_uri="/other",
+            )
+        )
+
+        assert list(conv.uris) == ["http://a.com/", "http://a.com/other"]
+        assert conv.domains == ["a.com"]
+
+
+def _fake_tshark(tmp_path, script: str) -> str:
+    path = tmp_path / "tshark"
+    path.write_text(f"#!/bin/sh\n{script}\n")
+    path.chmod(0o755)
+    return str(path)
+
+
+class TestExtractorStream:
+    def _extractor(self, tmp_path, script, timeout=20):
+        extractor = Extractor("/nonexistent.pcap", timeout=timeout)
+        extractor.tshark_path = _fake_tshark(tmp_path, script)
+        return extractor
+
+    def test_yields_lines(self, tmp_path):
+        extractor = self._extractor(tmp_path, "printf 'a\\nb\\n'")
+
+        assert list(extractor.stream([])) == ["a\n", "b\n"]
+
+    def test_unsupported_format_raises_after_output(self, tmp_path):
+        extractor = self._extractor(
+            tmp_path,
+            f'echo "x {UNSUPPORTED_CAPTURE_FORMAT_MSG}" >&2; exit 2',
+        )
+
+        with pytest.raises(UnsupportedCaptureFile):
+            list(extractor.stream([]))
+
+    def test_other_error_raises_runtime_error(self, tmp_path):
+        extractor = self._extractor(tmp_path, "echo out; exit 3")
+
+        with pytest.raises(RuntimeError):
+            list(extractor.stream([]))
+
+    def test_timeout_raises_without_yielding_truncated_line(self, tmp_path):
+        extractor = self._extractor(tmp_path, "printf 'one\\npart'; sleep 10", timeout=1)
+        seen = []
+
+        with pytest.raises(subprocess.TimeoutExpired):
+            for line in extractor.stream([]):
+                seen.append(line)
+
+        assert seen == ["one\n"]
+
+    def test_abandoned_stream_kills_tshark(self, tmp_path):
+        extractor = self._extractor(tmp_path, "echo one; sleep 30", timeout=60)
+        lines = extractor.stream([])
+
+        assert next(lines) == "one\n"
+        lines.close()
 
 
 class TestExtractorExecute:
@@ -319,12 +485,11 @@ class TestExtractorIgnoredFilter:
     )
     def test_display_filter_has_no_dangling_operator(self, mocker, ignore_ips, expected):
         extractor = Extractor("/nonexistent.pcap", ignore_ips=ignore_ips)
-        mock_execute = mocker.patch.object(extractor, "execute", return_value="")
-        mocker.patch.object(extractor, "_parse_conversation_stats")
+        mock_stream = mocker.patch.object(extractor, "stream", return_value=iter([]))
 
         extractor.extract()
 
-        command = mock_execute.call_args.args[0]
+        command = mock_stream.call_args.args[0]
         assert command[command.index("-Y") + 1] == expected
 
     def test_get_files_without_filters_omits_display_filter(self, mocker):
@@ -334,3 +499,67 @@ class TestExtractorIgnoredFilter:
         list(extractor.get_files())
 
         assert "-R" not in mock_execute.call_args.args[0]
+
+
+def _reference_stats_excluding(extractor, stream_ids):
+    stats = [replace(stat) for stat in extractor._stats]
+    for stream_id in stream_ids:
+        conv = extractor._conversations.get(("tcp", stream_id))
+        if not conv:
+            continue
+        endpoints = {(conv.src_ip, conv.src_port), (conv.dst_ip, conv.dst_port)}
+        tcp_stat = next(
+            (
+                t
+                for t in extractor._tcp_stats
+                if {(t.src_ip, t.src_port), (t.dst_ip, t.dst_port)} == endpoints
+            ),
+            None,
+        )
+        if not tcp_stat:
+            continue
+        for stat in stats:
+            if (stat.src_ip, stat.dst_ip) == (tcp_stat.src_ip, tcp_stat.dst_ip):
+                sent, received = tcp_stat.bytes_sent, tcp_stat.bytes_received
+            elif (stat.src_ip, stat.dst_ip) == (tcp_stat.dst_ip, tcp_stat.src_ip):
+                sent, received = tcp_stat.bytes_received, tcp_stat.bytes_sent
+            else:
+                continue
+            stat.bytes_sent = max(0, stat.bytes_sent - sent)
+            stat.bytes_received = max(0, stat.bytes_received - received)
+            break
+    return stats
+
+
+class TestExtractorStatsExcludingEquivalence:
+    @pytest.mark.parametrize("seed", range(20))
+    def test_matches_straightforward_implementation(self, seed):
+        rng = random.Random(seed)
+        ips = [ipaddress.ip_address(f"10.0.0.{i}") for i in range(1, 5)]
+        extractor = Extractor("/nonexistent.pcap")
+        for _ in range(rng.randint(1, 8)):
+            src, dst = rng.sample(ips, 2)
+            extractor._stats.append(
+                ConversationStat(src, dst, rng.randint(0, 5000), rng.randint(0, 5000))
+            )
+        for stream_id in range(rng.randint(1, 12)):
+            src, dst = rng.sample(ips, 2)
+            sport, dport = rng.choice([40000, 40001]), rng.choice([80, 443])
+            extractor._conversations[("tcp", stream_id)] = Conversation(
+                src, dst, sport, dport, stream_id=stream_id
+            )
+            extractor._tcp_stats.append(
+                ConversationStat(
+                    rng.choice([src, dst]),
+                    rng.choice([src, dst, ips[0]]),
+                    rng.randint(0, 3000),
+                    rng.randint(0, 3000),
+                    rng.choice([sport, dport]),
+                    rng.choice([sport, dport]),
+                )
+            )
+        excluded = [rng.randint(0, 14) for _ in range(rng.randint(0, 10))]
+
+        assert extractor.stats_excluding(excluded) == _reference_stats_excluding(
+            extractor, excluded
+        )
