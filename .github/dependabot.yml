@@ -1,4 +1,9 @@
 version: 2
+multi-ecosystem-groups:
+  python:
+    schedule:
+      interval: weekly
+
 updates:
   - package-ecosystem: github-actions
     directory: "/"
@@ -13,154 +18,112 @@ updates:
 
   - package-ecosystem: pip
     directory: "/ASARExtractor"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/ASTGrep"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/clamav-service"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/file-similarity"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/hashlookup"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/kunai"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/network-information"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/pcap-extractor"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/PylingualOnline"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/python-magic"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/remoteav"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/semgrep"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/simple-downloader"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
 
   - package-ecosystem: pip
     directory: "/tagscan"
-    schedule:
-      interval: weekly
-    groups:
-      python-dependencies:
-        patterns:
-          - "*"
+    patterns:
+      - "*"
+    multi-ecosystem-group: python
     cooldown:
       default-days: 7
