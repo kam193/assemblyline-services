@@ -342,8 +342,8 @@ assemblyline-toolbox==0.4.0 \
     # via
     #   -r requirements.txt
     #   assemblyline
-assemblyline-v4-service==4.8.0.2 \
-    --hash=sha256:2a2c0ff9f95d111eaf6ee7cc8c4099083b4b987f0b6e2f8e3d8aa539d6e63607
+assemblyline-v4-service==4.8.0.4 \
+    --hash=sha256:f70b3121f5649d5b53526f4d39875d188ae6786d6da0e0a0bbd39cf77a95c5a0
     # via
     #   -r requirements-test.in
     #   -r requirements.txt
@@ -3383,14 +3383,14 @@ semantic-version==2.10.0 \
     # via
     #   -r requirements.txt
     #   semgrep
-semgrep==1.184.0 \
-    --hash=sha256:0ce3064175a44236dd9fd35603627e3f56139ac61e13ca967bae2b76b2cec9bf \
-    --hash=sha256:0fc8a58e9a62de59ce644dde792dfc36764245d0139ab85632f66a8e0846a8c5 \
-    --hash=sha256:3c86b2961b4663d1338fb965de038c7869571661971b78e18e9346ab57e1e20a \
-    --hash=sha256:42a59e95433fd05a0908f8083e25656c90994c65549e483e0de8a1a0004a7adf \
-    --hash=sha256:cf82d77eb911f921902f3e9d098fb97604c5419c0a87cf7de7ab2944b05e2ceb \
-    --hash=sha256:d847abb8fb6fdde77d9e30a6bc869dbfcb68eff4142dcd77897c52635a7600d9 \
-    --hash=sha256:f794d7c6d33126b6881f80d069583ef35b52bd796d882a5fa249ce1124aba3f3
+semgrep==1.187.0 \
+    --hash=sha256:38de220f8def043060e62d3366fb79ae98fad0fa46e29dd0737734d320ca5ff2 \
+    --hash=sha256:79f0a3dc63607fada4ae2225599ab5eef8005124a8484814184df72805afcfc0 \
+    --hash=sha256:8639823c9a850549e3ddcc8d33ba4c78141a4a9c7fafebc8b0b83f53995faf58 \
+    --hash=sha256:a44a8f486719e69fe38c451c70b4808bed5532bbcb4c25a8dd04a74617dfcca0 \
+    --hash=sha256:a667205ac1244b2d0c38ab5ee7812bb679f51893c8d1484128c60729415bce3d \
+    --hash=sha256:ad160ed527bd153b96616814366a6d17f451d37babf75df6705327aede0cc8bd \
+    --hash=sha256:fc28bd9430e042299aab11315839732fca10786acae34b9f2c9cc6ad3b0dda0a
     # via -r requirements.txt
 sftpretty==1.2.4 \
     --hash=sha256:782b5e9a121091faa539370e11c033edabede5ab87f5bb4aed5d06695f871928 \
