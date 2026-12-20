@@ -266,7 +266,8 @@ class AssemblylineService(ServiceBase):
         for path in itertools.chain(sorted(domains), uris):
             try:
                 parsed = tldextract.extract(path)
-                domain = f"{parsed.domain}.{parsed.suffix}"
+                if not (domain := parsed.top_domain_under_public_suffix):
+                    continue
                 top_domains.add(domain)
                 if warn_new_domain == SelectedTagType.BOTH:
                     domains_to_check_creation.add(domain)

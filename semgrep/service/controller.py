@@ -6,6 +6,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from threading import RLock
@@ -149,7 +150,9 @@ class SemgrepScanController:
     def set_config(self, key: str, value: str):
         self._semgrep_config[key] = value
 
-    def _prepare_file_with_extension(self, file_path: str, file_type: str) -> str:
+    def _prepare_file_with_extension(
+        self, file_path: str, file_type: str, unique: bool = False
+    ) -> str:
         ext = LANGUAGE_TO_EXT.get(file_type, None)
         if not ext:
             # yeah, with languages we have an extension for we would just try;
@@ -165,7 +168,9 @@ class SemgrepScanController:
         # note: symlinks are ignored by semgrep LSP
         if os.path.exists(self._working_file):
             os.remove(self._working_file)
-        self._working_file = f"{self.workspace.name}/{os.path.basename(file_path)}{ext}"
+        # LSP: stale diagnostics from an earlier scan of the same file must not match
+        prefix = f"{uuid.uuid4().hex[:8]}_" if unique else ""
+        self._working_file = f"{self.workspace.name}/{prefix}{os.path.basename(file_path)}{ext}"
         os.link(file_path, self._working_file)
 
     def load_rules(self, rule_paths: list[str], rule_id_prefix: str):
@@ -520,7 +525,7 @@ class SemgrepLSPController(SemgrepScanController):
                     raise RecoverableError("Refreshing rules interrupted the scan")
 
                 self.last_results = []
-                self._prepare_file_with_extension(file_path, file_type)
+                self._prepare_file_with_extension(file_path, file_type, unique=True)
                 self._current_uri = f"file://{self._working_file}"
                 self._files_scanned += 1
 

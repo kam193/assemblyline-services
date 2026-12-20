@@ -151,6 +151,21 @@ class TestDomainLookup:
 
         assert request.result.sections[0].subsections[0].title_text == "Domain: example.com"
 
+    @pytest.mark.parametrize(
+        "tags",
+        [
+            {"network.static.domain": ["127.0.0.1"]},
+            {"network.dynamic.uri": ["http://127.0.0.1/a"]},
+            {"network.static.domain": ["e164.arpa"]},
+        ],
+    )
+    def test_ip_or_bare_suffix_is_not_looked_up(self, make_service, sample_file, whois_response, tags):
+        svc = make_service()
+
+        svc.execute(build_request(sample_file(), tags=tags))
+
+        assert whois_response["mock"].call_count == 0
+
     def test_unregistered_domain_gives_no_section(self, make_service, sample_file, whois_response):
         svc = make_service()
         request = build_request(sample_file(), tags={"network.static.domain": ["example.com"]})
