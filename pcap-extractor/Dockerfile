@@ -8,9 +8,11 @@ ENV SERVICE_PATH service.al_run.AssemblylineService
 USER root
 RUN --mount=type=secret,id=apt,target=/etc/apt/apt.conf.d/00cfg \
     echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections \
+        && printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: forky\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' > /etc/apt/sources.list.d/forky.sources \
+        && printf 'Package: *\nPin: release n=forky\nPin-Priority: 100\n' > /etc/apt/preferences.d/forky \
         && apt-get update \
         && apt-get upgrade -y \
-        && apt-get install -y tshark \
+        && apt-get install -y -t forky tshark \
         && rm -rf /var/lib/apt/lists/*
 
 USER assemblyline
