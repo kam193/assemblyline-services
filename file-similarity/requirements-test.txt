@@ -327,8 +327,8 @@ assemblyline-toolbox==0.4.0 \
     # via
     #   -r requirements.txt
     #   assemblyline
-assemblyline-v4-service==4.8.0.2 \
-    --hash=sha256:2a2c0ff9f95d111eaf6ee7cc8c4099083b4b987f0b6e2f8e3d8aa539d6e63607
+assemblyline-v4-service==4.8.0.4 \
+    --hash=sha256:f70b3121f5649d5b53526f4d39875d188ae6786d6da0e0a0bbd39cf77a95c5a0
     # via
     #   -r requirements.txt
     #   assemblyline-service-utilities
